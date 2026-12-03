@@ -37,6 +37,12 @@ data:
 
 Setup creates one **Renson Flux Go (IP address)** device containing all sensor entities, with a link to the unit's web interface.
 
+All sensors refresh every **5 minutes** by default, including existing installations
+without a saved interval. To change this after setup, go to **Settings → Devices &
+Services → Renson Flux Go → Configure** and set **Refresh interval (minutes)** to a
+whole number from **1 to 60**. The setting is saved per device, and saving it reloads
+the integration automatically to apply the new interval.
+
 The API key is printed in the leaflet delivered with the unit.
 Another way to get it is to visit Flux Go web UI, wait for it to ask you to press a button on it, then pass the authentication. `X-API-Key` HTTP header will now be sent in every HTTP request. Use your browser's dev tools console to inspect the requests.
 

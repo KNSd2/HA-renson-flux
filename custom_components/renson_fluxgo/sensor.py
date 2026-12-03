@@ -20,9 +20,9 @@ from homeassistant.helpers.update_coordinator import (
 )
 
 from . import DOMAIN
+from .const import CONF_REFRESH_INTERVAL, DEFAULT_REFRESH_INTERVAL
 
 _LOGGER = logging.getLogger(__name__)
-SCAN_INTERVAL = timedelta(minutes=15)
 WHOLE_NUMBER_FIELDS = (
     "relative_humidity",
     "absolute_humidity",
@@ -35,38 +35,41 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     config = hass.data[DOMAIN][entry.entry_id]
     api = config["api"]
     host = config["host"]
-
-    async def async_update_values():
-        try:
-            return await hass.async_add_executor_job(api.get, "/decision/sensor_values")
-        except (requests.RequestException, ValueError) as exc:
-            raise UpdateFailed(f"Cannot read Flux Go sensor values: {exc}") from exc
-
-    coordinator = DataUpdateCoordinator(
-        hass,
-        _LOGGER,
-        name=f"Renson Flux Go {host} sensor values",
-        update_method=async_update_values,
-        update_interval=SCAN_INTERVAL,
+    update_interval = timedelta(
+        minutes=entry.options.get(CONF_REFRESH_INTERVAL, DEFAULT_REFRESH_INTERVAL)
     )
-    config["sensor_coordinator"] = coordinator
-    await coordinator.async_refresh()
 
-    async def async_update_status():
-        try:
-            return await hass.async_add_executor_job(api.get, "/decision/status")
-        except (requests.RequestException, ValueError) as exc:
-            raise UpdateFailed(f"Cannot read Flux Go status: {exc}") from exc
+    async def async_create_coordinator(key, path, name):
+        async def async_update():
+            try:
+                return await hass.async_add_executor_job(api.get, path)
+            except (requests.RequestException, ValueError) as exc:
+                raise UpdateFailed(f"Cannot read Flux Go {name}: {exc}") from exc
 
-    status_coordinator = DataUpdateCoordinator(
-        hass,
-        _LOGGER,
-        name=f"Renson Flux Go {host} status",
-        update_method=async_update_status,
-        update_interval=SCAN_INTERVAL,
+        coordinator = DataUpdateCoordinator(
+            hass,
+            _LOGGER,
+            config_entry=entry,
+            name=f"Renson Flux Go {host} {name}",
+            update_method=async_update,
+            update_interval=update_interval,
+        )
+        config[key] = coordinator
+        await coordinator.async_refresh()
+        return coordinator
+
+    coordinator = await async_create_coordinator(
+        "sensor_coordinator", "/decision/sensor_values", "sensor values"
     )
-    config["status_coordinator"] = status_coordinator
-    await status_coordinator.async_refresh()
+    status_coordinator = await async_create_coordinator(
+        "status_coordinator", "/decision/status", "status"
+    )
+    boost_coordinator = await async_create_coordinator(
+        "boost_coordinator", "/decision", "boost"
+    )
+    filter_coordinator = await async_create_coordinator(
+        "filter_coordinator", "/filter/current_lifetime", "filter lifetime"
+    )
 
     value_entities = [
         FluxGoSensor(coordinator, entry, "relative_humidity", "Humidity (relative) indoor", "mdi:water-percent", "%"),
@@ -84,16 +87,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         
     ]
     status_entities = [
-        FluxGoBoostSensor(api, entry),
-        FluxGoFilterLifetimeSensor(api, entry),
+        FluxGoBoostSensor(boost_coordinator, entry),
+        FluxGoFilterLifetimeSensor(filter_coordinator, entry),
     ]
-    config["status_entities"] = status_entities
     async_add_entities(value_entities)
     async_add_entities([
         FluxGoBreezeSensor(status_coordinator, entry),
         FluxGoBypassSensor(status_coordinator, entry),
+        FluxGoFrostProtectionSensor(status_coordinator, entry),
     ])
-    async_add_entities(status_entities, True)
+    async_add_entities(status_entities)
 
 
 def _device_info(entry: ConfigEntry) -> DeviceInfo:
@@ -109,24 +112,14 @@ def _device_info(entry: ConfigEntry) -> DeviceInfo:
     )
 
 
-class FluxGoBaseSensor(SensorEntity):
-    def __init__(self, api, entry: ConfigEntry, key, name, icon):
+class FluxGoBaseSensor(CoordinatorEntity, SensorEntity):
+    def __init__(self, coordinator, entry: ConfigEntry, key, name, icon):
+        super().__init__(coordinator)
         host = entry.data["host"]
         self._attr_device_info = _device_info(entry)
-        self.api = api
         self._attr_name = name
         self._attr_icon = icon
         self._attr_unique_id = f"renson_flux_{host}_{key}"
-        self._attr_native_value = None
-
-    def read(self, path):
-        try:
-            self._attr_available = True
-            return self.api.get(path)
-        except (requests.RequestException, ValueError) as exc:
-            self._attr_available = False
-            _LOGGER.warning("Cannot read Renson Flux Go %s: %s", path, exc)
-            return None
 
 
 class FluxGoSensor(CoordinatorEntity, SensorEntity):
@@ -154,28 +147,33 @@ class FluxGoSensor(CoordinatorEntity, SensorEntity):
 
 
 class FluxGoBoostSensor(FluxGoBaseSensor):
-    def __init__(self, api, entry: ConfigEntry):
-        super().__init__(api, entry, "mode", "Boost Status", "mdi:fan")
+    def __init__(self, coordinator, entry: ConfigEntry):
+        super().__init__(coordinator, entry, "mode", "Boost Status", "mdi:fan")
 
-    def update(self):
-        data = self.read("/decision")
-        if data is None:
-            return
+    def _boost_values(self):
+        data = self.coordinator.data or {}
         room = data.get("room", {}).get("0", {})
         extract = room.get("extract", {}).get("boost", {})
         supply = room.get("supply", {}).get("boost", {})
-        enabled = [boost for boost in (extract, supply) if boost.get("enable")]
-        if enabled:
-            self._attr_native_value = "Boost"
-            self._attr_extra_state_attributes = {
+        return extract, supply
+
+    @property
+    def native_value(self):
+        if self.coordinator.data is None:
+            return None
+        return "Boost" if any(boost.get("enable") for boost in self._boost_values()) else "No boost"
+
+    @property
+    def extra_state_attributes(self):
+        extract, supply = self._boost_values()
+        if extract.get("enable") or supply.get("enable"):
+            return {
                 "extract_level": extract.get("level") if extract.get("enable") else None,
                 "supply_level": supply.get("level") if supply.get("enable") else None,
                 "extract_remaining_seconds": extract.get("remaining"),
                 "supply_remaining_seconds": supply.get("remaining"),
             }
-        else:
-            self._attr_native_value = "No boost"
-            self._attr_extra_state_attributes = {}
+        return {}
 
 
 class FluxGoStatusSensor(CoordinatorEntity, SensorEntity):
@@ -206,16 +204,22 @@ class FluxGoBypassSensor(FluxGoStatusSensor):
         super().__init__(coordinator, entry, "bypass", "Bypass Status", "mdi:valve")
 
 
+class FluxGoFrostProtectionSensor(FluxGoStatusSensor):
+    def __init__(self, coordinator, entry: ConfigEntry):
+        super().__init__(coordinator, entry, "frost_protection", "Frost Protection Status", "mdi:snowflake")
+
+
 class FluxGoFilterLifetimeSensor(FluxGoBaseSensor):
     _attr_device_class = SensorDeviceClass.DURATION
     _attr_native_unit_of_measurement = UnitOfTime.DAYS
     _attr_state_class = SensorStateClass.MEASUREMENT
 
-    def __init__(self, api, entry: ConfigEntry):
+    def __init__(self, coordinator, entry: ConfigEntry):
         super().__init__(
-            api, entry, "filter_current_lifetime", "Filter change in (days)", "mdi:air-filter"
+            coordinator, entry, "filter_current_lifetime", "Filter change in (days)", "mdi:air-filter"
         )
 
-    def update(self):
-        hours = self.read("/filter/current_lifetime")
-        self._attr_native_value = hours // 24 if hours is not None else None
+    @property
+    def native_value(self):
+        hours = self.coordinator.data
+        return hours // 24 if hours is not None else None

@@ -1,4 +1,18 @@
 {
+  "options": {
+    "step": {
+      "init": {
+        "title": "Refresh settings",
+        "description": "Choose how often to refresh all sensors (1–60 minutes).",
+        "data": {
+          "refresh_interval": "Refresh interval (minutes)"
+        }
+      }
+    },
+    "error": {
+      "invalid_refresh_interval": "Enter a whole number from 1 to 60."
+    }
+  },
   "config": {
     "step": {
       "user": {
